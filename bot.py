@@ -9,7 +9,7 @@ from telegram.ext import (
 )
 
 # ================= CONFIGURATION =================
-TOKEN = "8735916752:AAEWjlgF-2wyxWtkImictGQ-3pzc4vA6pCE"
+TOKEN = "9065732707:AAELaBiQkpbHt_dRuwosxXIbMjFW5sa3hbs"
 DEFAULT_UPI_ID = "bharatpe.8y0l1s2n7z76332@fbpe"
 ADMIN_ID = 6516079642
 CUSTOM_QR_PATH = "custom_qr.png"
