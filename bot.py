@@ -1,10 +1,12 @@
 import os
+import random
 import sqlite3
+import string
 import qrcode
 from io import BytesIO
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, BotCommand
 from telegram.ext import (
-    Application, CommandHandler, CallbackQueryHandler, MessageHandler, 
+    Application, CommandHandler, CallbackQueryHandler, MessageHandler,
     filters, ContextTypes, ConversationHandler
 )
 
@@ -13,6 +15,9 @@ TOKEN = "9065732707:AAELaBiQkpbHt_dRuwosxXIbMjFW5sa3hbs"
 DEFAULT_UPI_ID = "bharatpe.8y0l1s2n7z76332@fbpe"
 ADMIN_ID = 6516079642
 CUSTOM_QR_PATH = "custom_qr.png"
+
+SETUP_PROCESS_URL = "https://youtu.be/H0xIgqhs7QU?si=jUIGB7fUWvDP86fc"
+CUSTOMER_PROOF_URL = "https://t.me/VITORFAULT/154?single"
 
 # Conversation States
 (
@@ -24,8 +29,9 @@ CUSTOM_QR_PATH = "custom_qr.png"
     AWAITING_PRICE_EDIT,
     AWAITING_NEW_UPI,
     AWAITING_NEW_QR,
-    AWAITING_BINANCE_LINK
-) = range(1, 10)
+    AWAITING_BINANCE_LINK,
+    AWAITING_MANUAL_SEND,
+) = range(1, 11)
 
 # Default Categories & Products structure (With USD $)
 DEFAULT_PRODUCTS = {
@@ -48,12 +54,20 @@ DEFAULT_PRODUCTS = {
         ("GBOX 6 MONTH | 1000 INR | 10$", "GBox 6 Month", 1000),
         ("GBOX 1 YEAR | 1500 INR | 15$", "GBox 1 Year", 1500)
     ],
-    "✍️ Esign": [
-        ("ESIGN 1 YEAR CERTIFICATE | 800 INR | 8$", "Esign 1 Year Certificate", 800)
+    "✍️ Fluorite Magic": [
+        ("1 day | 300 INR | 3$", "Fluorite Magic 1 day", 300),
+        ("7 day | 850 INR | 9$", "Fluorite Magic 7 day", 850),
+        ("1 mon | 1500 INR | 15$", "Fluorite Magic 1 mon", 1500)
     ],
-    "🔑 Monite Key": [
-        ("7 DAY KEY | 600 INR | 6$", "Monite 7 Day Key", 600),
-        ("31 DAYS KEY | 1000 INR | 10$", "Monite 31 Days Key", 1000)
+    "🔑 Fluorite Proxy": [
+        ("1 day | 200 INR | 2$", "Fluorite Proxy 1 day", 200),
+        ("7 day | 550 INR | 6$", "Fluorite Proxy 7 day", 550),
+        ("1 mon | 1200 INR | 12$", "Fluorite Proxy 1 mon", 1200)
+    ],
+    "🌐 Fluorite External": [
+        ("1 day | 300 INR | 3$", "Fluorite External 1 day", 300),
+        ("7 day | 750 INR | 8$", "Fluorite External 7 day", 750),
+        ("1 mon | 1400 INR | 15$", "Fluorite External 1 mon", 1400)
     ]
 }
 
@@ -61,18 +75,18 @@ DEFAULT_PRODUCTS = {
 def init_db():
     conn = sqlite3.connect("shop_data.db")
     cursor = conn.cursor()
-    
+
     cursor.execute('''CREATE TABLE IF NOT EXISTS keys (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         key_code TEXT UNIQUE,
                         status TEXT DEFAULT 'AVAILABLE'
                     )''')
-    
+
     cursor.execute('''CREATE TABLE IF NOT EXISTS coupons (
                         code TEXT PRIMARY KEY,
                         discount INT
                     )''')
-                    
+
     cursor.execute('''CREATE TABLE IF NOT EXISTS blocked_users (
                         user_id TEXT PRIMARY KEY
                     )''')
@@ -108,9 +122,31 @@ def init_db():
                     "INSERT INTO products (category, btn_label, item_name, price) VALUES (?, ?, ?, ?)",
                     (cat, label, item_name, price)
                 )
+    else:
+        cursor.execute("UPDATE products SET category='✍️ Fluorite Magic' WHERE category='✍️ Esign'")
+        cursor.execute("UPDATE products SET category='🔑 Fluorite Proxy' WHERE category='🔑 Monite Key'")
+
+        # Replace old Esign items under Fluorite Magic with the new 1 day / 7 day / 1 mon items
+        cursor.execute("DELETE FROM products WHERE category='✍️ Fluorite Magic' AND lower(item_name) LIKE '%esign%'")
+        cursor.execute("SELECT COUNT(*) FROM products WHERE category='✍️ Fluorite Magic'")
+        if cursor.fetchone()[0] == 0:
+            for label, item_name, price in DEFAULT_PRODUCTS["✍️ Fluorite Magic"]:
+                cursor.execute(
+                    "INSERT INTO products (category, btn_label, item_name, price) VALUES (?, ?, ?, ?)",
+                    ("✍️ Fluorite Magic", label, item_name, price)
+                )
+
+        for cat in ["🔑 Fluorite Proxy", "🌐 Fluorite External"]:
+            cursor.execute("SELECT COUNT(*) FROM products WHERE category=?", (cat,))
+            if cursor.fetchone()[0] == 0:
+                for label, item_name, price in DEFAULT_PRODUCTS[cat]:
+                    cursor.execute(
+                        "INSERT INTO products (category, btn_label, item_name, price) VALUES (?, ?, ?, ?)",
+                        (cat, label, item_name, price)
+                    )
 
     default_coupons = [
-        ("IOSKEY300D", 300), ("KEYS200D", 200), 
+        ("IOSKEY300D", 300), ("KEYS200D", 200),
         ("VIPOFF500D", 500), ("PROMO100D", 100), ("SAVE400D", 400)
     ]
     for code, disc in default_coupons:
@@ -161,6 +197,31 @@ def get_products_by_category(category):
     conn.close()
     return rows
 
+def generate_random_key(length=16):
+    chars = string.ascii_uppercase + string.digits
+    return "".join(random.choices(chars, k=length))
+
+def get_duration_heading(item_name):
+    lower = (item_name or "").lower()
+    if "1 day" in lower:
+        return "1 Day key"
+    if "7 day" in lower:
+        return "7 Day key"
+    if "1 mon" in lower or "1 month" in lower or "31 day" in lower:
+        return "1 Mon key"
+    return "1 Day key"
+
+def build_normal_order_admin_kb(order_id, user_id):
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("✅ Approve Order", callback_data=f"appr_{order_id}_{user_id}", api_kwargs={"style": "primary"}),
+            InlineKeyboardButton("❌ Reject Order", callback_data=f"rejc_{order_id}_{user_id}", api_kwargs={"style": "danger"})
+        ],
+        [
+            InlineKeyboardButton("✍️ Type and Send", callback_data=f"typesend_{order_id}_{user_id}", api_kwargs={"style": "primary"})
+        ]
+    ])
+
 def esc(text):
     if not text:
         return ""
@@ -170,22 +231,23 @@ def esc(text):
 def get_user_menu():
     kb = [
         [
-            KeyboardButton("💎 Fluorite Keys", style="primary"), 
+            KeyboardButton("💎 Fluorite Keys", style="primary"),
             KeyboardButton("🤖 Android Keys", style="primary")
         ],
         [
-            KeyboardButton("📱 Full iOS Panel", style="primary"), 
+            KeyboardButton("📱 Full iOS Panel", style="primary"),
             KeyboardButton("🛠️ Full Android Panel", style="primary")
         ],
         [
-            KeyboardButton("📦 GBox", style="primary"), 
-            KeyboardButton("✍️ Esign", style="primary")
+            KeyboardButton("📦 GBox", style="primary"),
+            KeyboardButton("✍️ Fluorite Magic", style="primary")
         ],
         [
-            KeyboardButton("🔑 Monite Key", style="primary"), 
-            KeyboardButton("👤 Profile", style="success")
+            KeyboardButton("🔑 Fluorite Proxy", style="primary"),
+            KeyboardButton("🌐 Fluorite External", style="primary")
         ],
         [
+            KeyboardButton("👤 Profile", style="success"),
             KeyboardButton("📜 My Orders", style="success")
         ]
     ]
@@ -194,15 +256,15 @@ def get_user_menu():
 def get_admin_menu():
     kb = [
         [
-            KeyboardButton("📦 Manage Products", style="primary"), 
+            KeyboardButton("📦 Manage Products", style="primary"),
             KeyboardButton("📋 Orders", style="success")
         ],
         [
-            KeyboardButton("🏷️ Discount Coupon", style="primary"), 
+            KeyboardButton("🏷️ Discount Coupon", style="primary"),
             KeyboardButton("💳 Payment Method", style="primary")
         ],
         [
-            KeyboardButton("🚫 Block User", style="danger"), 
+            KeyboardButton("🚫 Block User", style="danger"),
             KeyboardButton("❌ Exit Admin", style="danger")
         ]
     ]
@@ -222,10 +284,10 @@ def get_single_cancel_button():
         [InlineKeyboardButton("❌ Cancel Order", callback_data="cancel_order", api_kwargs={"style": "danger"})]
     ])
 
-# ================= COMMAND / START =================
+# ================= COMMAND / START & MENU COMMANDS =================
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = str(update.effective_user.id)
-    
+
     conn = sqlite3.connect("shop_data.db")
     c = conn.cursor()
     c.execute("SELECT user_id FROM blocked_users WHERE user_id=?", (user_id,))
@@ -239,6 +301,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⚡ **Welcome Admin!** Select option from panel:", reply_markup=get_admin_menu())
     else:
         await update.message.reply_text("✨ **Welcome to the Shop!** Choose a product category below:", reply_markup=get_user_menu())
+
+async def setup_process_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(SETUP_PROCESS_URL)
+
+async def customer_proof_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(CUSTOMER_PROOF_URL)
 
 # ================= PHOTO SCREENSHOT FORWARDING =================
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -259,12 +327,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="Markdown"
     )
 
-    admin_btn = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("✅ Approve Order", callback_data=f"appr_{order_id}_{user.id}", api_kwargs={"style": "primary"}),
-            InlineKeyboardButton("❌ Reject Order", callback_data=f"rejc_{order_id}_{user.id}", api_kwargs={"style": "danger"})
-        ]
-    ])
+    admin_btn = build_normal_order_admin_kb(order_id, user.id)
 
     username_str = f"(@{esc(user.username)})" if user.username else ""
     full_name = esc(user.first_name)
@@ -308,9 +371,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             kb = []
             for cat in categories:
                 kb.append([InlineKeyboardButton(f"📁 {cat}", callback_data=f"admcat_{cat}", api_kwargs={"style": "primary"})])
-            
+
             kb.append([
-                InlineKeyboardButton("➕ Add Key Stock", callback_data="admin_add_key", api_kwargs={"style": "primary"}), 
+                InlineKeyboardButton("➕ Add Key Stock", callback_data="admin_add_key", api_kwargs={"style": "primary"}),
                 InlineKeyboardButton("➖ Remove Key Stock", callback_data="admin_rem_key", api_kwargs={"style": "danger"})
             ])
             await update.message.reply_text("📦 **Manage Product Categories & Price List:**\n\nSelect a category to edit prices or add new products:", reply_markup=InlineKeyboardMarkup(kb))
@@ -329,12 +392,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             for r in rows:
                 ord_id, u_id, item, amt, st = r
-                admin_btn = InlineKeyboardMarkup([
-                    [
-                        InlineKeyboardButton("✅ Approve Order", callback_data=f"appr_{ord_id}_{u_id}", api_kwargs={"style": "primary"}),
-                        InlineKeyboardButton("❌ Reject Order", callback_data=f"rejc_{ord_id}_{u_id}", api_kwargs={"style": "danger"})
-                    ]
-                ])
+                admin_btn = build_normal_order_admin_kb(ord_id, u_id)
                 msg = (
                     f"📋 **Order #{ord_id}**\n\n"
                     f"👤 **User ID:** `{u_id}`\n"
@@ -348,7 +406,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif text == "🏷️ Discount Coupon":
             kb = InlineKeyboardMarkup([
                 [
-                    InlineKeyboardButton("➕ Add Coupon", callback_data="admin_add_coupon", api_kwargs={"style": "primary"}), 
+                    InlineKeyboardButton("➕ Add Coupon", callback_data="admin_add_coupon", api_kwargs={"style": "primary"}),
                     InlineKeyboardButton("➖ Remove Coupon", callback_data="admin_rem_coupon", api_kwargs={"style": "danger"})
                 ]
             ])
@@ -358,7 +416,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif text == "💳 Payment Method":
             kb = InlineKeyboardMarkup([
                 [
-                    InlineKeyboardButton("✏️ Edit UPI ID", callback_data="admin_edit_upi", api_kwargs={"style": "primary"}), 
+                    InlineKeyboardButton("✏️ Edit UPI ID", callback_data="admin_edit_upi", api_kwargs={"style": "primary"}),
                     InlineKeyboardButton("🖼️ Change QR", callback_data="admin_change_qr", api_kwargs={"style": "primary"})
                 ]
             ])
@@ -384,7 +442,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for p_id, btn_label, item_name, price in products:
             cb_data = f"pay_{item_name}_{price}"
             kb.append([InlineKeyboardButton(btn_label, callback_data=cb_data, api_kwargs={"style": "primary"})])
-        
+
         await update.message.reply_text(f"Select option for {text}:", reply_markup=InlineKeyboardMarkup(kb))
 
     elif text == "👤 Profile":
@@ -469,7 +527,8 @@ async def button_tap(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data.startswith("pay_"):
         await query.answer()
-        _, item_name, amount = data.split("_")
+        _, rest = data.split("_", 1)
+        item_name, amount = rest.rsplit("_", 1)
         context.user_data['last_item'] = item_name
         context.user_data['last_amount'] = int(amount)
         context.user_data['discounted_amount'] = int(amount)
@@ -518,10 +577,10 @@ async def button_tap(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data.startswith("binrej_"):
         await query.answer("Order Rejected")
         target_uid = data.split("_")[1]
-        
+
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back to Main Menu", callback_data="close_payment", api_kwargs={"style": "primary"})]])
         rejection_text = "sorry we couldn't process your payment right now plz tryagain later"
-        
+
         await context.bot.send_message(chat_id=int(target_uid), text=rejection_text, reply_markup=kb)
         await query.edit_message_text(f"{query.message.text}\n\n🔴 **REJECTED BY ADMIN**")
 
@@ -541,14 +600,14 @@ async def button_tap(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer()
         category = data.split("_", 1)[1]
         products = get_products_by_category(category)
-        
+
         msg = f"📂 **Category:** `{category}`\n\n**Current Products & Prices:**\n"
         for _, btn_label, _, price in products:
             msg += f"• {btn_label}\n"
-            
+
         kb = InlineKeyboardMarkup([
             [
-                InlineKeyboardButton("✏️ Edit Prices", callback_data=f"admeditp_{category}", api_kwargs={"style": "primary"}), 
+                InlineKeyboardButton("✏️ Edit Prices", callback_data=f"admeditp_{category}", api_kwargs={"style": "primary"}),
                 InlineKeyboardButton("➕ Add Product", callback_data=f"admaddp_{category}", api_kwargs={"style": "primary"})
             ]
         ])
@@ -570,11 +629,11 @@ async def button_tap(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer()
         category = data.split("_", 1)[1]
         products = get_products_by_category(category)
-        
+
         kb = []
         for p_id, btn_label, _, _ in products:
             kb.append([InlineKeyboardButton(f"✏️ {btn_label}", callback_data=f"selpedit_{p_id}", api_kwargs={"style": "primary"})])
-            
+
         await query.message.reply_text("Select product to edit price:", reply_markup=InlineKeyboardMarkup(kb))
 
     elif data.startswith("selpedit_"):
@@ -584,40 +643,54 @@ async def button_tap(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text("✏️ **Please enter the new price (INR) for this product:**", parse_mode="Markdown")
         return AWAITING_PRICE_EDIT
 
-    # APPROVE BUTTON ACTION
+    # TYPE AND SEND MANUAL MESSAGE TO CUSTOMER
+    elif data.startswith("typesend_"):
+        await query.answer()
+        _, order_id, user_id = data.split("_")
+        context.user_data['typesend_order_id'] = order_id
+        context.user_data['typesend_user_id'] = int(user_id)
+        await query.message.reply_text(
+            f"✍️ **Type & Send Message for Order #{order_id}**\n\nJo bhi aap abhi likh kar bhejenge, wo direct customer (`{user_id}`) ke paas send ho jayega:",
+            parse_mode="Markdown"
+        )
+        return AWAITING_MANUAL_SEND
+
+    # APPROVE BUTTON ACTION (16-CHAR RANDOM KEY + DURATION FORMAT + TAP TO COPY)
     elif data.startswith("appr_"):
         _, order_id, user_id = data.split("_")
-        
+
         conn = sqlite3.connect("shop_data.db")
         c = conn.cursor()
-        c.execute("SELECT id, key_code FROM keys WHERE status='AVAILABLE' LIMIT 1")
-        row = c.fetchone()
+        c.execute("SELECT item FROM orders WHERE order_id=?", (order_id,))
+        ord_row = c.fetchone()
+        item_name = ord_row[0] if ord_row else "1 day"
 
-        if row:
-            key_id, key_code = row
-            c.execute("UPDATE keys SET status='SOLD' WHERE id=?", (key_id,))
-            c.execute("UPDATE orders SET status='APPROVED' WHERE order_id=?", (order_id,))
-            conn.commit()
-            conn.close()
+        key_code = generate_random_key(16)
+        duration_heading = get_duration_heading(item_name)
 
-            await query.answer(text="Order Approved & Key Sent!", show_alert=True)
+        c.execute("INSERT OR IGNORE INTO keys (key_code, status) VALUES (?, 'SOLD')", (key_code,))
+        c.execute("UPDATE orders SET status='APPROVED' WHERE order_id=?", (order_id,))
+        conn.commit()
+        conn.close()
 
-            delivery_msg = (
-                f"✅ **Payment Approved!**\n\n"
-                f"Thank you for your purchase. Here is your Key:\n\n"
-                f"🔑 `{key_code}`\n\n"
-                f"*(Tap button below to copy)*"
-            )
-            delivery_kb = InlineKeyboardMarkup([
-                [InlineKeyboardButton("📋 Tap to Copy Key", callback_data=f"copykey_{key_code}", api_kwargs={"style": "primary"})]
-            ])
-            await context.bot.send_message(chat_id=int(user_id), text=delivery_msg, parse_mode="Markdown", reply_markup=delivery_kb)
-            
+        await query.answer(text="Order Approved & Random Key Sent!", show_alert=True)
+
+        delivery_msg = (
+            f"{duration_heading} 🔑\n"
+            f"`{key_code}`\n\n"
+            f"Thanks For Shopping ❤️\n"
+            f"Vitor Fault"
+        )
+        delivery_kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📋 Tap Keys to copy", callback_data=f"copykey_{key_code}", api_kwargs={"style": "primary"})]
+        ])
+        await context.bot.send_message(chat_id=int(user_id), text=delivery_msg, parse_mode="Markdown", reply_markup=delivery_kb)
+
+        if query.message.caption is not None:
             updated_caption = f"{query.message.caption}\n\n🟢 **ORDER STATE: COMPLETED & DELIVERED**"
             await query.edit_message_caption(caption=updated_caption, reply_markup=None, parse_mode="Markdown")
         else:
-            conn.close()
-            await query.answer(text="⚠️ OUT OF STOCK! Add keys in Admin Menu!", show_alert=True)
+            await query.edit_message_text(f"{query.message.text}\n\n🟢 **ORDER STATE: COMPLETED & DELIVERED**", parse_mode="Markdown")
 
     # REJECT BUTTON ACTION
     elif data.startswith("rejc_"):
@@ -632,9 +705,12 @@ async def button_tap(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         rejection_msg = "❌ **Your payment got rejected.** For information please do the right payment on given QR."
         await context.bot.send_message(chat_id=int(user_id), text=rejection_msg, parse_mode="Markdown")
-        
-        updated_caption = f"{query.message.caption}\n\n🔴 **ORDER STATE: REJECTED & DISMISSED**"
-        await query.edit_message_caption(caption=updated_caption, reply_markup=None, parse_mode="Markdown")
+
+        if query.message.caption is not None:
+            updated_caption = f"{query.message.caption}\n\n🔴 **ORDER STATE: REJECTED & DISMISSED**"
+            await query.edit_message_caption(caption=updated_caption, reply_markup=None, parse_mode="Markdown")
+        else:
+            await query.edit_message_text(f"{query.message.text}\n\n🔴 **ORDER STATE: REJECTED & DISMISSED**", parse_mode="Markdown")
 
     # Admin Management Callbacks
     elif data == "admin_add_key":
@@ -699,6 +775,19 @@ async def button_tap(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return AWAITING_BLOCK_USER
 
 # ================= CONVERSATION INPUT PROCESSORS =================
+async def process_admin_manual_send(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg_text = update.message.text
+    target_uid = context.user_data.get('typesend_user_id')
+    order_id = context.user_data.get('typesend_order_id')
+
+    if target_uid:
+        await context.bot.send_message(chat_id=int(target_uid), text=msg_text)
+        await update.message.reply_text(f"✅ Message sent to customer for Order #{order_id}!")
+    else:
+        await update.message.reply_text("⚠️ Customer info missing. Please tap Type and Send again.")
+
+    return ConversationHandler.END
+
 async def process_user_coupon(update: Update, context: ContextTypes.DEFAULT_TYPE):
     code = update.message.text.strip().upper()
     conn = sqlite3.connect("shop_data.db")
@@ -736,8 +825,8 @@ async def process_admin_add_product(update: Update, context: ContextTypes.DEFAUL
 
         usd_price = max(1, price // 100)
         btn_label = f"{prod_name.upper()} | {price} INR | {usd_price}$"
-        
-        clean_cat_name = category.replace("💎 ", "").replace("🤖 ", "").replace("📱 ", "").replace("🛠️ ", "").replace("📦 ", "").replace("✍️ ", "").replace("🔑 ", "").strip()
+
+        clean_cat_name = category.replace("💎 ", "").replace("🤖 ", "").replace("📱 ", "").replace("🛠️ ", "").replace("📦 ", "").replace("✍️ ", "").replace("🔑 ", "").replace("🌐 ", "").strip()
         item_name = f"{clean_cat_name} {prod_name}"
 
         conn = sqlite3.connect("shop_data.db")
@@ -762,17 +851,17 @@ async def process_admin_edit_price(update: Update, context: ContextTypes.DEFAULT
     try:
         new_price = int(''.join(filter(str.isdigit, raw_text)))
         usd_price = max(1, new_price // 100)
-        
+
         conn = sqlite3.connect("shop_data.db")
         c = conn.cursor()
         c.execute("SELECT btn_label, item_name FROM products WHERE id=?", (p_id,))
         row = c.fetchone()
-        
+
         if row:
             old_label, item_name = row
             duration_part = old_label.split("|")[0].strip()
             new_label = f"{duration_part} | {new_price} INR | {usd_price}$"
-            
+
             c.execute("UPDATE products SET btn_label=?, price=? WHERE id=?", (new_label, new_price, p_id))
             conn.commit()
             await update.message.reply_text(f"✅ **Price Updated Successfully!**\n\n**New Label:** {new_label}", parse_mode="Markdown")
@@ -857,7 +946,7 @@ async def process_admin_binance_link(update: Update, context: ContextTypes.DEFAU
 # ================= QR PAYMENT SCREEN =================
 async def send_payment_qr(chat_id, context, item_name, amount, message_obj=None, discount_applied=0):
     upi_id = get_current_upi()
-    
+
     if os.path.exists(CUSTOM_QR_PATH):
         with open(CUSTOM_QR_PATH, 'rb') as f:
             bio = BytesIO(f.read())
@@ -868,7 +957,7 @@ async def send_payment_qr(chat_id, context, item_name, amount, message_obj=None,
         bio = BytesIO()
         bio.name = 'qr.png'
         qr.save(bio, 'PNG')
-    
+
     bio.seek(0)
 
     caption_text = f"📌 **UPI ID:** `{upi_id}`\n*(Tap UPI ID to copy)*\n\n"
@@ -888,7 +977,7 @@ async def send_payment_qr(chat_id, context, item_name, amount, message_obj=None,
             await message_obj.delete()
         except:
             pass
-        
+
     await context.bot.send_photo(
         chat_id=chat_id,
         photo=bio,
@@ -900,7 +989,9 @@ async def send_payment_qr(chat_id, context, item_name, amount, message_obj=None,
 # ================= POST INIT (SET MENU COMMANDS) =================
 async def post_init(application: Application):
     commands = [
-        BotCommand("start", "Start the store bot and open main menu")
+        BotCommand("start", "Start the store bot and open main menu"),
+        BotCommand("setup_process", "Setup Process"),
+        BotCommand("customer_proof", "Customer Proof"),
     ]
     await application.bot.set_my_commands(commands)
 
@@ -920,12 +1011,15 @@ def main():
             AWAITING_NEW_UPI: [MessageHandler(filters.TEXT & ~filters.COMMAND, process_admin_edit_upi)],
             AWAITING_NEW_QR: [MessageHandler((filters.PHOTO | filters.Document.ALL) & ~filters.COMMAND, process_admin_change_qr)],
             AWAITING_BINANCE_LINK: [MessageHandler(filters.TEXT & ~filters.COMMAND, process_admin_binance_link)],
+            AWAITING_MANUAL_SEND: [MessageHandler(filters.TEXT & ~filters.COMMAND, process_admin_manual_send)],
         },
         fallbacks=[],
         per_message=False
     )
 
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("setup_process", setup_process_cmd))
+    app.add_handler(CommandHandler("customer_proof", customer_proof_cmd))
     app.add_handler(conv_handler)
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
